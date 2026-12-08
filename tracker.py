@@ -10276,6 +10276,7 @@ def _reset_geometry_history(reason):
     global _tau_ubyvanie, _az_nakop, _az_pred, _az_skorost, _az_skorost_ts, _az_sigma
     global _los_ugol, _los_skorost, _los_skorost_ts
     global _filtr_los
+    global _ab_los, _ab_az
     global prev_box_size_px, box_growth_smoothed
     global _rassh_nakop, _flow_rasshirenie, _ryad_iz_flow
     global _score_do_rosta, _tau_hold_val, _tau_hold_t
@@ -10307,6 +10308,10 @@ def _reset_geometry_history(reason):
     _filtr_los["az"] = None
     _filtr_los["t_los"] = None
     _filtr_los["t_az"] = None
+    # AB-состояние тоже принадлежит непрерывной геометрии: после разрыва
+    # старая скорость даст ложный rate до сходимости.
+    _ab_los = {"x": None, "v": None, "t": None}
+    _ab_az = {"x": None, "v": None, "t": None}
     prev_box_size_px = None
     box_growth_smoothed = 0.0
     _size_hist.clear()
@@ -12324,7 +12329,9 @@ def _update_control_from_target_impl():
             if _den > 1e-6:
                 _az_win = sum(
                     (_xs[i] - _mx) * (_ys[i] - _my) for i in range(_n)) / _den
-                _az_ab = _ab_rate(_az_tek, _ab_az, now_mono)
+                # AB кормим развёрнутым накопителем, не сырым _az_tek:
+                # иначе переход через ±180° даёт residual ~360° и всплеск rate.
+                _az_ab = _ab_rate(_az_nakop, _ab_az, now_mono)
                 _az_skorost = _az_ab if _az_ab is not None else _az_win
                 _az_skorost_ts = now_mono
                 _ost = [_ys[i] - (_my + _az_skorost * (_xs[i] - _mx))
