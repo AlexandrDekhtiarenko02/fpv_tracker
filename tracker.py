@@ -9052,6 +9052,7 @@ def reset_tracking(to_acq=False):
     _filtr_los = {"los": None, "az": None, "t_los": None, "t_az": None}
     _ab_los = {"x": None, "v": None, "t": None}
     _ab_az = {"x": None, "v": None, "t": None}
+    _ab_tau = {"x": None, "v": None, "t": None}
     _pn_baza = None
     _pn_nabor_cel = None
 
@@ -9470,6 +9471,11 @@ AB_ALPHA = 0.35
 AB_BETA = AB_ALPHA * AB_ALPHA / (2.0 - AB_ALPHA)  # ~0.074
 _ab_los = {"x": None, "v": None, "t": None}
 _ab_az = {"x": None, "v": None, "t": None}
+# AB для τ: predict с физикой τ̇ ≈ -1 (постоянная скорость сближения).
+# Глушит кадр-к-кадру дрожание окна без большого лага.
+_ab_tau = {"x": None, "v": None, "t": None}
+TAU_AB_ALPHA = 0.25
+TAU_AB_BETA = TAU_AB_ALPHA * TAU_AB_ALPHA / (2.0 - TAU_AB_ALPHA)
 
 
 def _skorost_gladkaya(rate_dps, key, now):
@@ -9518,6 +9524,45 @@ def _ab_rate(meas, st, now):
     st["x"] = x_pred + AB_ALPHA * r
     st["v"] = st["v"] + (AB_BETA / dt) * r
     return st["v"]
+
+
+def _ab_tau_update(meas, now):
+    """Alpha-beta на τ с процессом τ̇ = -1.
+
+    Возвращает сглаженное τ (или экстраполяцию, если meas is None и
+    прошло мало времени). None — нет оценки.
+    """
+    st = _ab_tau
+    if meas is None:
+        if st["x"] is None or st["t"] is None:
+            return None
+        dt = now - st["t"]
+        if dt <= 0.0 or dt > 1.5:
+            return None
+        # экстраполяция: τ уменьшается примерно на 1 с за секунду
+        return max(0.15, st["x"] - dt)
+    m = float(meas)
+    if m <= 0.15:
+        return None
+    if st["x"] is None or st["t"] is None:
+        st["x"] = m
+        st["v"] = -1.0
+        st["t"] = now
+        return m
+    dt = max(1e-3, now - st["t"])
+    st["t"] = now
+    # predict с физикой
+    x_pred = st["x"] + st["v"] * dt
+    # мягко тянем скорость к -1
+    st["v"] = 0.85 * st["v"] + 0.15 * (-1.0)
+    r = m - x_pred
+    st["x"] = x_pred + TAU_AB_ALPHA * r
+    st["v"] = st["v"] + (TAU_AB_BETA / dt) * r
+    if st["x"] < 0.15:
+        st["x"] = 0.15
+    return st["x"]
+
+
 def _skolzyashiy(rate_dps):
     """Член скользящего режима, м/с².
 
@@ -9929,17 +9974,25 @@ def _estimate_closure(box_w, box_h, box_cy, now_mono, k, box_cx=None):
             if naklon > TAU_MIN_GROWTH_PER_S:
                 tau = 1.0 / naklon - (now_mono - mx)
                 if tau > 0.0:
-                    out["tau_s"] = tau
-                    # Погрешность времени равна относительной погрешности
-                    # наклона — это та же дробь, только числитель и
-                    # знаменатель поменялись местами.
-                    ost = [ys[i] - (my + naklon * (xs[i] - mx))
-                           for i in range(m)]
-                    if m > 2:
-                        s_ost = math.sqrt(
-                            sum(v * v for v in ost) / float(m - 2))
-                        se = s_ost / math.sqrt(den)
-                        out["tau_sigma_s"] = tau * (se / naklon)
+                    # сырой τ из окна → AB с физикой τ̇≈-1
+                    tau_f = _ab_tau_update(tau, now_mono)
+                    if tau_f is not None:
+                        out["tau_s"] = tau_f
+                        # sigma оставляем от окна (AB не увеличивает неопределённость)
+                        ost = [ys[i] - (my + naklon * (xs[i] - mx))
+                               for i in range(m)]
+                        if m > 2:
+                            s_ost = math.sqrt(
+                                sum(v * v for v in ost) / float(m - 2))
+                            se = s_ost / math.sqrt(den)
+                            out["tau_sigma_s"] = tau_f * (se / naklon)
+                    else:
+                        out["tau_s"] = None
+                else:
+                    # окно не дало положительного τ — пробуем короткую экстраполяцию
+                    tau_f = _ab_tau_update(None, now_mono)
+                    if tau_f is not None:
+                        out["tau_s"] = tau_f
 
     # --- дальность по наземной цели ---
     # Угол линии визирования не требует высоты и арма: это тангаж
@@ -10277,6 +10330,7 @@ def _reset_geometry_history(reason):
     global _los_ugol, _los_skorost, _los_skorost_ts
     global _filtr_los
     global _ab_los, _ab_az
+    global _ab_tau
     global prev_box_size_px, box_growth_smoothed
     global _rassh_nakop, _flow_rasshirenie, _ryad_iz_flow
     global _score_do_rosta, _tau_hold_val, _tau_hold_t
@@ -10312,6 +10366,7 @@ def _reset_geometry_history(reason):
     # старая скорость даст ложный rate до сходимости.
     _ab_los = {"x": None, "v": None, "t": None}
     _ab_az = {"x": None, "v": None, "t": None}
+    _ab_tau = {"x": None, "v": None, "t": None}
     prev_box_size_px = None
     box_growth_smoothed = 0.0
     _size_hist.clear()
