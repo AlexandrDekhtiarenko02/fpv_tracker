@@ -2293,7 +2293,7 @@ YAW_BANK_PWM_MAX = 8.0
 # далеко от цели борт просто падает.
 GAZ_PWM_PER_MPS = 25.0
 GAZ_SINK_MAX = 6.0
-GAZ_NIZHE_MAX = 120.0
+GAZ_NIZHE_MAX = 170.0          # было 120: нос вниз + газ≈висение давал слишком медленное снижение
 GAZ_TAU_MIN_S = 1.5
 GAZ_TAU_MAX_S = 30.0
 
@@ -9611,9 +9611,16 @@ def _gaz_po_energii(base, alt_m, tau_s, n_tau, sigma_s, vario_cms,
     Сравнения нет — база как есть.
     """
     del ubyv
-    if alt_m is None or tau_s is None or vario_cms is None:
+    if alt_m is None or vario_cms is None:
         return float(base)
-    if not _tau_nadyozhen(tau_s, n_tau, sigma_s):
+    # Запасной путь: tau нет или ненадёжен, но нос уже вниз и vario свежий —
+    # немного снимаем, чтобы высота не висела.
+    if tau_s is None or not _tau_nadyozhen(tau_s, n_tau, sigma_s):
+        # pitch_off недоступен здесь; используем знак vario как слабый сигнал.
+        # Если уже снижаемся слабо (<1 м/с) — снимаем 30 PWM.
+        fakt = -float(vario_cms) / 100.0
+        if fakt < 1.0:
+            return float(base) - 30.0
         return float(base)
     alt = float(alt_m)
     tau = float(tau_s)
@@ -9622,9 +9629,12 @@ def _gaz_po_energii(base, alt_m, tau_s, n_tau, sigma_s, vario_cms,
     nuzhno = alt / tau
     fakt = -float(vario_cms) / 100.0
     izb = fakt - nuzhno
-    # Мягкая реакция вместо жёсткого ШИМ/м/с.
-    # На малых ошибках почти линейно (~12 PWM/м/с), на больших насыщается.
-    dob = 80.0 * math.tanh(izb / 4.0)
+    # Сильнее вниз (перелёт: высота не успевает), мягче вверх.
+    # На малых ошибках ~20 PWM/м/с вниз, насыщение ~−140.
+    if izb < 0:
+        dob = 140.0 * math.tanh(izb / 3.0)
+    else:
+        dob = 60.0 * math.tanh(izb / 5.0)
     return float(base) + dob
 
 
@@ -13726,6 +13736,14 @@ def _update_control_from_target_impl():
         _cel_lin = _gaz_po_energii(
             _baza_lin, _alt_en, _tau_en, len(_tau_hist), _sig_en, _var_bl,
             box_cy, box[3] - box[1], _tau_ubyvanie)
+        # Нос вниз, а газ ещё около висения — принудительно снимаем.
+        # Иначе вертикальная составляющая тяги почти не падает.
+        _fc_pitch_now = None
+        with state_lock:
+            _fc_pitch_now = app_state.get("fc_pitch_deg")
+        if (_fc_pitch_now is not None and float(_fc_pitch_now) < -8.0
+                and (_tau_ubyvanie is None or float(_tau_ubyvanie) < 0.2)):
+            _cel_lin = min(_cel_lin, _baza_lin - 50.0)
         # Набор только на дальнем пологом. На заходе — ноль.
         _dal_nab = (closure.get("range_m") if isinstance(closure, dict) else None)
         _cel_lin += _nabor_pwm(_alt_en, _dal_nab)
